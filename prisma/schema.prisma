@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model Register {
+  id           Int       @id @default(autoincrement())
+  name         String
+  className    String    @map("class")
+  rollNo       String    @map("roll_no")
+  isVerified   Boolean   @default(false) @map("is_verified")
+  isDeleted    Boolean   @default(false) @map("is_deleted")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  verifiedAt   DateTime? @map("verified_at")
+  details      Json?     @db.Json
+
+  phone        String?   @map("phone")
+  email        String?   @map("email")
+
+  // NEW: credentials + reset
+  passwordHash String?   @map("password_hash")
+  resetOtp     String?   @map("reset_otp")
+  resetOtpExp  DateTime? @map("reset_otp_exp")
+
+  otp          String?   @map("otp")
+  otpExpiresAt DateTime? @map("otp_expires_at")
+
+  @@unique([rollNo, className], name: "rollNo_className")
+  @@map("register")
+}
