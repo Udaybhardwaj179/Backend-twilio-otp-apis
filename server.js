@@ -12,25 +12,59 @@ app.use(express.json());
 
 const sms = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 
-// ---------- helpers ----------
+// ---------- constants & helpers ----------
+const PURPOSE = {
+  VERIFY: "ACCOUNT_VERIFY",
+  RESET: "PASSWORD_RESET",
+};
+
 const RegisterSchema = z.object({
   name: z.string().min(1),
   className: z.string().min(1),
   rollNo: z.string().min(1),
-  phone: z.string().optional(),
+  phone: z.string().optional(),           // E.164 preferred (+91..., +1...)
   email: z.string().email().optional(),
-  details: z.any().optional(),
-  password: z.string().min(6).optional(), // NEW (optional at register)
+  details: z.any().optional(),            // JSON like { bca: { year: 2002 } }
+  password: z.string().min(6).optional(), // optional at register
 });
 
 function generateOtp(length = 6) {
-  const n = 10 ** length;
-  return String(crypto.randomInt(0, n)).padStart(length, "0");
+  // Secure numeric OTP with constant length
+  return String(crypto.randomInt(0, 10 ** length)).padStart(length, "0");
+}
+
+async function createOtpToken(prisma, userId, purpose, ttlMinutes = 10) {
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
+  const code = generateOtp(6);
+  const token = await prisma.otpToken.create({
+    data: { userId, purpose, code, expiresAt },
+  });
+  return token;
+}
+
+async function validateAndConsumeOtp(prisma, userId, purpose, code) {
+  const token = await prisma.otpToken.findFirst({
+    where: {
+      userId,
+      purpose,
+      code,
+      consumedAt: null,
+      expiresAt: { gt: new Date() },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!token) return false;
+
+  await prisma.otpToken.update({
+    where: { id: token.id },
+    data: { consumedAt: new Date() },
+  });
+  return true;
 }
 
 // ---------- routes ----------
 
-// REGISTER (send OTP; create user; optional password)
+// REGISTER (create user; create VERIFY OTP; SMS)
 app.post("/register", async (req, res) => {
   try {
     const parsed = RegisterSchema.parse(req.body);
@@ -41,17 +75,6 @@ app.post("/register", async (req, res) => {
     });
     if (existing) {
       return res.status(409).json({ error: "Student already exists for this class." });
-    }
-
-    const otp = generateOtp(6);
-    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    if (phone) {
-      await sms.messages.create({
-        to: phone,
-        from: process.env.TWILIO_FROM,
-        body: `Your verification code is ${otp}. It expires in 10 minutes.`,
-      });
     }
 
     const passwordHash = password ? await bcrypt.hash(password, 10) : null;
@@ -67,15 +90,23 @@ app.post("/register", async (req, res) => {
         phone,
         email,
         passwordHash,
-        otp,
-        otpExpiresAt,
       },
       select: {
         id: true, name: true, className: true, rollNo: true,
-        isVerified: true, isDeleted: true, createdAt: true, verifiedAt: true,
+        isVerified: true, isDeleted: true, createdAt: true,
         details: true, phone: true, email: true
       }
     });
+
+    // create VERIFY token and send
+    const token = await createOtpToken(prisma, user.id, PURPOSE.VERIFY, 10);
+    if (phone) {
+      await sms.messages.create({
+        to: phone,
+        from: process.env.TWILIO_FROM,
+        body: `Your verification code is ${token.code}. It expires in 10 minutes.`,
+      });
+    }
 
     return res.status(201).json({
       message: phone
@@ -95,7 +126,7 @@ app.post("/register", async (req, res) => {
   }
 });
 
-// VERIFY (OTP for account verification)
+// VERIFY (ACCOUNT_VERIFY OTP -> mark isVerified)
 app.post("/verify", async (req, res) => {
   const { rollNo, className, otp } = req.body || {};
   if (!rollNo || !className || !otp) {
@@ -106,22 +137,19 @@ app.post("/verify", async (req, res) => {
       where: { rollNo_className: { rollNo, className } },
     });
     if (!user) return res.status(404).json({ error: "User not found" });
-    if (user.isVerified) return res.json({ message: "Already verified" });
+    if (user.isVerified) return res.json({ message: "Otp Expired" });
 
-    const expired = !user.otpExpiresAt || user.otpExpiresAt < new Date();
-    if (!user.otp || user.otp !== otp || expired) {
-      return res.status(400).json({ error: "Invalid or expired OTP" });
-    }
+    const ok = await validateAndConsumeOtp(prisma, user.id, PURPOSE.VERIFY, otp);
+    if (!ok) return res.status(400).json({ error: "Invalid or expired OTP" });
 
     await prisma.register.update({
-      where: { rollNo_className: { rollNo, className } },
-      data: {
-        isVerified: true,
-        verifiedAt: new Date(),
-        otp: null,
-        otpExpiresAt: null,
-      },
+      where: { id: user.id },
+      data: { isVerified: true },
     });
+    // await prisma.otpToken.update({
+    //   where: { id: user.id },
+    //   data: { code: null },
+    // });
 
     return res.json({ message: "Verified successfully" });
   } catch (e) {
@@ -130,7 +158,7 @@ app.post("/verify", async (req, res) => {
   }
 });
 
-// LOGIN (by rollNo + className or by email; requires password & verified)
+// LOGIN (by rollNo + className OR by email; requires password & verified)
 app.post("/login", async (req, res) => {
   const LoginSchema = z.object({
     rollNo: z.string().optional(),
@@ -141,7 +169,6 @@ app.post("/login", async (req, res) => {
   try {
     const { rollNo, className, email, password } = LoginSchema.parse(req.body);
 
-    // locate user
     let user = null;
     if (email) {
       user = await prisma.register.findFirst({ where: { email } });
@@ -160,7 +187,6 @@ app.post("/login", async (req, res) => {
     const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) return res.status(401).json({ error: "Invalid credentials" });
 
-    // Keep it simple: return success (add JWT later if needed)
     return res.json({
       message: "Login successful",
       user: {
@@ -169,8 +195,7 @@ app.post("/login", async (req, res) => {
         className: user.className,
         rollNo: user.rollNo,
         email: user.email,
-        phone: user.phone,
-        verifiedAt: user.verifiedAt
+        phone: user.phone
       }
     });
   } catch (err) {
@@ -182,7 +207,7 @@ app.post("/login", async (req, res) => {
   }
 });
 
-// FORGOT PASSWORD (send reset OTP via SMS to user's phone)
+// FORGOT PASSWORD (create RESET OTP; SMS)
 app.post("/forgot-password", async (req, res) => {
   const ForgotSchema = z.object({
     rollNo: z.string().optional(),
@@ -206,18 +231,12 @@ app.post("/forgot-password", async (req, res) => {
     if (!user) return res.status(404).json({ error: "User not found" });
     if (!user.phone) return res.status(400).json({ error: "No phone on file for SMS reset" });
 
-    const resetOtp = generateOtp(6);
-    const resetOtpExp = new Date(Date.now() + 10 * 60 * 1000);
-
-    await prisma.register.update({
-      where: { id: user.id },
-      data: { resetOtp, resetOtpExp },
-    });
+    const token = await createOtpToken(prisma, user.id, PURPOSE.RESET, 10);
 
     await sms.messages.create({
       to: user.phone,
       from: process.env.TWILIO_FROM,
-      body: `Your password reset code is ${resetOtp}. It expires in 10 minutes.`,
+      body: `Your password reset code is ${token.code}. It expires in 10 minutes.`,
     });
 
     return res.json({ message: "Reset OTP sent via SMS" });
@@ -230,7 +249,7 @@ app.post("/forgot-password", async (req, res) => {
   }
 });
 
-// RESET PASSWORD (submit reset OTP + new password)
+// RESET PASSWORD (validate RESET OTP; set new password)
 app.post("/reset-password", async (req, res) => {
   const ResetSchema = z.object({
     rollNo: z.string().optional(),
@@ -254,15 +273,14 @@ app.post("/reset-password", async (req, res) => {
     }
 
     if (!user) return res.status(404).json({ error: "User not found" });
-    const expired = !user.resetOtpExp || user.resetOtpExp < new Date();
-    if (!user.resetOtp || user.resetOtp !== otp || expired) {
-      return res.status(400).json({ error: "Invalid or expired reset OTP" });
-    }
+
+    const ok = await validateAndConsumeOtp(prisma, user.id, PURPOSE.RESET, otp);
+    if (!ok) return res.status(400).json({ error: "Invalid or expired reset OTP" });
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
     await prisma.register.update({
       where: { id: user.id },
-      data: { passwordHash, resetOtp: null, resetOtpExp: null },
+      data: { passwordHash },
     });
 
     return res.json({ message: "Password reset successful" });
@@ -274,6 +292,57 @@ app.post("/reset-password", async (req, res) => {
     return res.status(500).json({ error: "Internal server error" });
   }
 });
+
+// Get the users the data -GET Routes
+// GET /classes
+app.get("/classes", async (req, res) => {
+  try {
+    const { includeUnverified, includeDeleted, class: classFilter } = req.query;
+
+    const where = {
+      ...(includeDeleted === "true" ? {} : { isDeleted: false }),
+      ...(includeUnverified === "true" ? {} : { isVerified: true }),
+      ...(classFilter
+        ? { className: { in: String(classFilter).split(",").map(s => s.trim()) } }
+        : {}),
+    };
+
+    const rows = await prisma.register.findMany({
+      where,
+      orderBy: [{ className: "asc" }, { rollNo: "asc" }],
+      select: {
+        id: true,
+        name: true,
+        className: true,
+        rollNo: true,
+        isVerified: true,
+        isDeleted: true,
+        createdAt: true,
+        details: true,
+        phone: true,
+        email: true,
+      },
+    });
+
+    // group + count
+    const grouped = rows.reduce((acc, r) => {
+      const key = r.className;
+      if (!acc[key]) acc[key] = { count: 0, records: [] };
+      acc[key].count += 1;
+      acc[key].records.push(r);
+      return acc;
+    }, {});
+    if (rows.length===0){
+      return res.json({ message: "Record Is Empty" })
+    }
+    return res.json(grouped);
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`Server running on :${PORT}`));

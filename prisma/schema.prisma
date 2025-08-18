@@ -6,6 +6,12 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+enum OtpPurpose {
+  ACCOUNT_VERIFY
+  PASSWORD_RESET
+}
+
 model Register {
   id           Int       @id @default(autoincrement())
   name         String
@@ -14,20 +20,32 @@ model Register {
   isVerified   Boolean   @default(false) @map("is_verified")
   isDeleted    Boolean   @default(false) @map("is_deleted")
   createdAt    DateTime  @default(now()) @map("created_at")
-  verifiedAt   DateTime? @map("verified_at")
+  // verifiedAt REMOVED (as requested)
   details      Json?     @db.Json
 
   phone        String?   @map("phone")
   email        String?   @map("email")
-
-  // NEW: credentials + reset
   passwordHash String?   @map("password_hash")
-  resetOtp     String?   @map("reset_otp")
-  resetOtpExp  DateTime? @map("reset_otp_exp")
 
-  otp          String?   @map("otp")
-  otpExpiresAt DateTime? @map("otp_expires_at")
+  // relation
+  otps         OtpToken[]
 
   @@unique([rollNo, className], name: "rollNo_className")
   @@map("register")
+}
+
+model OtpToken {
+  id         Int         @id @default(autoincrement())
+  userId     Int         @map("user_id")
+  purpose    OtpPurpose
+  code       String
+  expiresAt  DateTime    @map("expires_at")
+  consumedAt DateTime?   @map("consumed_at")
+  createdAt  DateTime    @default(now()) @map("created_at")
+
+  user       Register    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, code])
+  @@index([expiresAt])
+  @@map("otp_token")
 }
