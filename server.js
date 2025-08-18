@@ -295,52 +295,42 @@ app.post("/reset-password", async (req, res) => {
 
 // Get the users the data -GET Routes
 // GET /classes
-app.get("/classes", async (req, res) => {
+// GET /verified-users
+app.get("/verified-users", async (req, res) => {
   try {
-    const { includeUnverified, includeDeleted, class: classFilter } = req.query;
-
-    const where = {
-      ...(includeDeleted === "true" ? {} : { isDeleted: false }),
-      ...(includeUnverified === "true" ? {} : { isVerified: true }),
-      ...(classFilter
-        ? { className: { in: String(classFilter).split(",").map(s => s.trim()) } }
-        : {}),
-    };
-
-    const rows = await prisma.register.findMany({
-      where,
-      orderBy: [{ className: "asc" }, { rollNo: "asc" }],
+    // fetch only verified users
+    const users = await prisma.register.findMany({
+      where: { isVerified: true },
       select: {
         id: true,
         name: true,
         className: true,
         rollNo: true,
-        isVerified: true,
-        isDeleted: true,
-        createdAt: true,
-        details: true,
-        phone: true,
         email: true,
+        phone: true,
+        createdAt: true,
+        details: true
       },
     });
 
-    // group + count
-    const grouped = rows.reduce((acc, r) => {
-      const key = r.className;
-      if (!acc[key]) acc[key] = { count: 0, records: [] };
-      acc[key].count += 1;
-      acc[key].records.push(r);
-      return acc;
-    }, {});
-    if (rows.length===0){
-      return res.json({ message: "Record Is Empty" })
+    // group by className
+    const grouped = {};
+    for (const user of users) {
+      const cls = user.className;
+      if (!grouped[cls]) {
+        grouped[cls] = { count: 0, records: [] };
+      }
+      grouped[cls].count++;
+      grouped[cls].records.push(user);
     }
+
     return res.json(grouped);
   } catch (err) {
     console.error(err);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
+
 
 
 
